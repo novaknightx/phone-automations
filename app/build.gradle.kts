@@ -69,6 +69,11 @@ dependencies {
     // WorkManager (short event-driven background jobs)
     implementation("androidx.work:work-runtime-ktx:2.10.5")
 
+    // Single approved exception to no-Play-Services rule: battery-efficient Geofencing API
+    implementation("com.google.android.gms:play-services-location:21.3.0")
+    // Ensure Fragment >= 1.3.0 for ActivityResult lint check with Play Services transitive dep
+    implementation("androidx.fragment:fragment:1.8.6")
+
     // Unit tests
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")

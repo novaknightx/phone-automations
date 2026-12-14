@@ -14,6 +14,9 @@ interface RuleDao {
     @Query("SELECT * FROM rules WHERE enabled = 1 AND triggerType = 'TIME'")
     suspend fun getEnabledTimeRules(): List<RuleEntity>
 
+    @Query("SELECT * FROM rules WHERE enabled = 1 AND (triggerType = 'LOCATION_ENTER' OR triggerType = 'LOCATION_EXIT')")
+    suspend fun getEnabledLocationRules(): List<RuleEntity>
+
     @Query("SELECT * FROM rules WHERE enabled = 1 AND triggerType = :triggerType")
     suspend fun getEnabledByTrigger(triggerType: String): List<RuleEntity>
 

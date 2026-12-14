@@ -37,10 +37,15 @@ import androidx.compose.ui.unit.dp
 import com.example.phoneautomations.data.ActionType
 import com.example.phoneautomations.data.AutomationRule
 import com.example.phoneautomations.data.RepeatMode
+import com.example.phoneautomations.data.RingerModeOption
 import com.example.phoneautomations.data.RuleAction
+import com.example.phoneautomations.data.RuleCondition
+import com.example.phoneautomations.data.RuleTemplate
 import com.example.phoneautomations.data.RunLogEntity
 import com.example.phoneautomations.data.TriggerConfig
 import com.example.phoneautomations.data.TriggerType
+import com.example.phoneautomations.scheduler.GeofenceValidator
+import com.example.phoneautomations.sos.SosMessageBuilder
 import java.util.Calendar
 import java.util.Date
 
@@ -55,9 +60,27 @@ private val WEEKDAY_OPTIONS = listOf(
 )
 
 fun describeTrigger(rule: AutomationRule): String {
-    return when (rule.triggerType) {
+    val base = when (rule.triggerType) {
         TriggerType.CHARGER_CONNECTED -> "When charger connects"
         TriggerType.CHARGER_DISCONNECTED -> "When charger disconnects"
+        TriggerType.BATTERY_LOW -> "When battery is low"
+        TriggerType.BATTERY_OKAY -> "When battery recovers"
+        TriggerType.HEADSET_CONNECTED -> "When audio connects"
+        TriggerType.WIFI_CONNECTED -> "When Wi-Fi connects"
+        TriggerType.SCREEN_ON -> "When screen turns on"
+        TriggerType.SCREEN_OFF -> "When screen turns off"
+        TriggerType.AIRPLANE_ON -> "When airplane mode turns on"
+        TriggerType.AIRPLANE_OFF -> "When airplane mode turns off"
+        TriggerType.POWER_SAVER_ON -> "When power saver turns on"
+        TriggerType.POWER_SAVER_OFF -> "When power saver turns off"
+        TriggerType.LOCATION_ENTER -> {
+            val place = rule.triggerConfig.placeName.ifBlank { "saved place" }
+            "When entering $place (${rule.triggerConfig.radiusMeters} m)"
+        }
+        TriggerType.LOCATION_EXIT -> {
+            val place = rule.triggerConfig.placeName.ifBlank { "saved place" }
+            "When leaving $place (${rule.triggerConfig.radiusMeters} m)"
+        }
         TriggerType.TIME -> {
             val h = rule.triggerConfig.hour.toString().padStart(2, '0')
             val m = rule.triggerConfig.minute.toString().padStart(2, '0')
@@ -69,6 +92,58 @@ fun describeTrigger(rule: AutomationRule): String {
                         .filter { it.first in rule.triggerConfig.weekdays }
                         .joinToString(", ") { it.second }
                     if (labels.isBlank()) "Weekdays at $h:$m" else "$labels at $h:$m"
+                }
+            }
+        }
+    }
+    return if (rule.condition.useTimeWindow) {
+        val sh = rule.condition.startHour.toString().padStart(2, '0')
+        val sm = rule.condition.startMinute.toString().padStart(2, '0')
+        val eh = rule.condition.endHour.toString().padStart(2, '0')
+        val em = rule.condition.endMinute.toString().padStart(2, '0')
+        "$base · only $sh:$sm–$eh:$em"
+    } else base
+}
+
+@Composable
+fun GalleryScreen(
+    templates: List<RuleTemplate>,
+    onAddTemplate: (RuleTemplate) -> Unit,
+    contentPadding: PaddingValues,
+) {
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(contentPadding),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        items(templates, key = { it.title }) { tpl ->
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(tpl.title, style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        tpl.description,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            tpl.triggerSummary,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Button(onClick = { onAddTemplate(tpl) }) {
+                            Text("Add")
+                        }
+                    }
                 }
             }
         }
@@ -95,7 +170,7 @@ fun RulesScreen(
             Text("No rules yet", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(6.dp))
             Text(
-                "Tap + to create a time or charger rule.",
+                "Tap + to create a time, charger, or location rule.",
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
@@ -161,6 +236,10 @@ fun RuleEditorScreen(
     onSave: (AutomationRule) -> Unit,
     onDelete: (AutomationRule) -> Unit,
     onCancel: () -> Unit,
+    onRequestSmsPermission: () -> Unit,
+    onPickContact: (onPicked: (String) -> Unit) -> Unit,
+    onTestSos: (String, String) -> Unit,
+    onOpenDialer: (String) -> Unit,
     contentPadding: PaddingValues,
 ) {
     var name by remember(initialRule?.id) { mutableStateOf(initialRule?.name ?: "") }
@@ -170,6 +249,25 @@ fun RuleEditorScreen(
     var minuteText by remember(initialRule?.id) { mutableStateOf((initialRule?.triggerConfig?.minute ?: 0).toString()) }
     var repeatMode by remember(initialRule?.id) { mutableStateOf(initialRule?.triggerConfig?.repeatMode ?: RepeatMode.DAILY) }
     var weekdays by remember(initialRule?.id) { mutableStateOf(initialRule?.triggerConfig?.weekdays ?: emptySet()) }
+
+    // Location fields (no map view in Phase 2)
+    var placeName by remember(initialRule?.id) { mutableStateOf(initialRule?.triggerConfig?.placeName ?: "") }
+    var latText by remember(initialRule?.id) {
+        mutableStateOf(if ((initialRule?.triggerConfig?.latitude ?: 0.0) != 0.0) initialRule!!.triggerConfig.latitude.toString() else "")
+    }
+    var lonText by remember(initialRule?.id) {
+        mutableStateOf(if ((initialRule?.triggerConfig?.longitude ?: 0.0) != 0.0) initialRule!!.triggerConfig.longitude.toString() else "")
+    }
+    var radiusMeters by remember(initialRule?.id) {
+        mutableStateOf(GeofenceValidator.clampRadius(initialRule?.triggerConfig?.radiusMeters ?: 200))
+    }
+
+    // Phase 3 "Only if" condition state
+    var useTimeWindow by remember(initialRule?.id) { mutableStateOf(initialRule?.condition?.useTimeWindow ?: false) }
+    var condStartHour by remember(initialRule?.id) { mutableStateOf((initialRule?.condition?.startHour ?: 22).toString()) }
+    var condEndHour by remember(initialRule?.id) { mutableStateOf((initialRule?.condition?.endHour ?: 7).toString()) }
+    var condWeekdays by remember(initialRule?.id) { mutableStateOf(initialRule?.condition?.weekdays ?: emptySet()) }
+
     var actions by remember(initialRule?.id) {
         mutableStateOf(
             initialRule?.actions?.ifEmpty { listOf(RuleAction(ActionType.NOTIFICATION, title = "Rule ran", message = "Done")) }
@@ -206,6 +304,21 @@ fun RuleEditorScreen(
                         label = { Text(t.label) },
                     )
                 }
+            }
+            val triggerNote = when (triggerType) {
+                TriggerType.WIFI_CONNECTED ->
+                    "Runs once when unmetered Wi-Fi connects (uses WorkManager constraints, zero battery polling)."
+                TriggerType.SCREEN_ON, TriggerType.SCREEN_OFF, TriggerType.HEADSET_CONNECTED ->
+                    "Android blocks this trigger in the background without an always-on service. Kept zero-battery; you can always test via Run now."
+                else -> null
+            }
+            if (triggerNote != null) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    triggerNote,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
 
@@ -255,6 +368,78 @@ fun RuleEditorScreen(
             }
         }
 
+        if (GeofenceValidator.isLocationTrigger(triggerType)) {
+            item {
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Place details", style = MaterialTheme.typography.titleSmall)
+                        OutlinedTextField(
+                            value = placeName,
+                            onValueChange = { placeName = it },
+                            label = { Text("Place name (e.g. Home)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = latText,
+                                onValueChange = { latText = it },
+                                label = { Text("Latitude") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f),
+                            )
+                            OutlinedTextField(
+                                value = lonText,
+                                onValueChange = { lonText = it },
+                                label = { Text("Longitude") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        Text("Radius: $radiusMeters m (100–1000 m)")
+                        Slider(
+                            value = radiusMeters.toFloat(),
+                            onValueChange = { radiusMeters = GeofenceValidator.clampRadius(it.toInt()) },
+                            valueRange = GeofenceValidator.MIN_RADIUS_METERS.toFloat()..GeofenceValidator.MAX_RADIUS_METERS.toFloat(),
+                        )
+                    }
+                }
+            }
+        }
+
+        item {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Only run during specific hours", style = MaterialTheme.typography.titleSmall)
+                        Switch(checked = useTimeWindow, onCheckedChange = { useTimeWindow = it })
+                    }
+                    if (useTimeWindow) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = condStartHour,
+                                onValueChange = { condStartHour = it.filter(Char::isDigit).take(2) },
+                                label = { Text("Start hour (0–23)") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f),
+                            )
+                            OutlinedTextField(
+                                value = condEndHour,
+                                onValueChange = { condEndHour = it.filter(Char::isDigit).take(2) },
+                                label = { Text("End hour (0–23)") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         item {
             HorizontalDivider()
             Spacer(Modifier.height(4.dp))
@@ -263,6 +448,7 @@ fun RuleEditorScreen(
 
         items(actions.size) { index ->
             val action = actions[index]
+            var newNumber by remember { mutableStateOf("") }
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(
                     modifier = Modifier.padding(12.dp),
@@ -325,6 +511,46 @@ fun RuleEditorScreen(
                                 )
                             }
                         }
+                        ActionType.RINGER_MODE -> {
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                RingerModeOption.entries.forEach { mode ->
+                                    FilterChip(
+                                        selected = action.ringerMode == mode,
+                                        onClick = {
+                                            actions = actions.toMutableList().also { it[index] = action.copy(ringerMode = mode) }
+                                        },
+                                        label = { Text(mode.label) },
+                                    )
+                                }
+                            }
+                        }
+                        ActionType.FLASHLIGHT -> {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(if (action.flashlightOn) "Turn flashlight ON" else "Turn flashlight OFF")
+                                Switch(
+                                    checked = action.flashlightOn,
+                                    onCheckedChange = { v ->
+                                        actions = actions.toMutableList().also { it[index] = action.copy(flashlightOn = v) }
+                                    },
+                                )
+                            }
+                        }
+                        ActionType.WAIT -> {
+                            Text("Pause for ${action.waitSeconds} second${if (action.waitSeconds == 1) "" else "s"}")
+                            Slider(
+                                value = action.waitSeconds.toFloat(),
+                                onValueChange = { v ->
+                                    actions = actions.toMutableList().also {
+                                        it[index] = action.copy(waitSeconds = v.toInt().coerceIn(1, 30))
+                                    }
+                                },
+                                valueRange = 1f..30f,
+                            )
+                        }
                         ActionType.OPEN_URL -> {
                             OutlinedTextField(
                                 value = action.url,
@@ -336,6 +562,188 @@ fun RuleEditorScreen(
                                 modifier = Modifier.fillMaxWidth(),
                             )
                         }
+                        ActionType.SOS_MESSAGE -> {
+                            Text(
+                                "Always asks via notification first (60s timeout). Never sends automatically.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            OutlinedTextField(
+                                value = action.sosMessage,
+                                onValueChange = { v ->
+                                    actions = actions.toMutableList().also { it[index] = action.copy(sosMessage = v) }
+                                },
+                                label = { Text("SOS message text") },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Text("Contacts (${action.sosContacts.size}/${SosMessageBuilder.MAX_CONTACTS}, numbers only)")
+                            action.sosContacts.forEachIndexed { cIdx, num ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(num)
+                                    TextButton(onClick = {
+                                        val next = action.sosContacts.toMutableList().also { it.removeAt(cIdx) }
+                                        actions = actions.toMutableList().also { it[index] = action.copy(sosContacts = next) }
+                                    }) { Text("Remove") }
+                                }
+                            }
+                            if (action.sosContacts.size < SosMessageBuilder.MAX_CONTACTS) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedTextField(
+                                        value = newNumber,
+                                        onValueChange = { newNumber = it },
+                                        label = { Text("Phone number") },
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    OutlinedButton(onClick = {
+                                        val trimmed = newNumber.trim()
+                                        if (trimmed.isNotEmpty()) {
+                                            val next = SosMessageBuilder.sanitizeContacts(action.sosContacts + trimmed)
+                                            actions = actions.toMutableList().also { it[index] = action.copy(sosContacts = next) }
+                                            newNumber = ""
+                                        }
+                                    }) { Text("Add") }
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        onPickContact { picked ->
+                                            val next = SosMessageBuilder.sanitizeContacts(action.sosContacts + picked)
+                                            actions = actions.toMutableList().also { it[index] = action.copy(sosContacts = next) }
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) { Text("Pick from contacts") }
+                            }
+                            OutlinedTextField(
+                                value = action.ownNumber,
+                                onValueChange = { v ->
+                                    actions = actions.toMutableList().also { it[index] = action.copy(ownNumber = v) }
+                                },
+                                label = { Text("Your own number (for Test SOS)") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(onClick = {
+                                    val own = action.ownNumber.trim()
+                                    if (own.isEmpty()) {
+                                        errorMessage = "Enter your own number first to send a Test SOS."
+                                    } else {
+                                        errorMessage = ""
+                                        onTestSos(own, action.sosMessage)
+                                    }
+                                }) { Text("Test SOS") }
+                                OutlinedButton(onClick = { onOpenDialer("112") }) {
+                                    Text("Dial 112")
+                                }
+                            }
+                        }
+                        ActionType.OPEN_DIALER -> {
+                            Text(
+                                "Opens the phone dialer only. You press call yourself.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            OutlinedTextField(
+                                value = action.dialNumber,
+                                onValueChange = { v ->
+                                    actions = actions.toMutableList().also { it[index] = action.copy(dialNumber = v) }
+                                },
+                                label = { Text("Number to prefill") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            OutlinedButton(onClick = {
+                                actions = actions.toMutableList().also { it[index] = action.copy(dialNumber = "112") }
+                            }) { Text("Use emergency number 112") }
+                        }
+                        ActionType.SET_BRIGHTNESS -> {
+                            Text("Brightness: ${action.brightness}%")
+                            Slider(
+                                value = action.brightness.toFloat(),
+                                onValueChange = { v ->
+                                    actions = actions.toMutableList().also { it[index] = action.copy(brightness = v.toInt()) }
+                                },
+                                valueRange = 0f..100f,
+                            )
+                        }
+                        ActionType.COPY_CLIPBOARD -> {
+                            OutlinedTextField(
+                                value = action.clipboardText,
+                                onValueChange = { v ->
+                                    actions = actions.toMutableList().also { it[index] = action.copy(clipboardText = v) }
+                                },
+                                label = { Text("Text to copy") },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                        ActionType.OPEN_APP -> {
+                            OutlinedTextField(
+                                value = action.appPackage,
+                                onValueChange = { v ->
+                                    actions = actions.toMutableList().also { it[index] = action.copy(appPackage = v) }
+                                },
+                                label = { Text("App package (e.g. com.android.chrome)") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                        ActionType.SPEAK_TEXT -> {
+                            OutlinedTextField(
+                                value = action.speakText,
+                                onValueChange = { v ->
+                                    actions = actions.toMutableList().also { it[index] = action.copy(speakText = v) }
+                                },
+                                label = { Text("Text to speak aloud") },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                        ActionType.VIBRATE -> {
+                            Text(
+                                "Gives a short 300 ms vibration pulse.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        ActionType.PLAY_SOUND -> {
+                            Text(
+                                "Plays the default notification sound.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        ActionType.EMAIL_DRAFT -> {
+                            OutlinedTextField(
+                                value = action.emailTo,
+                                onValueChange = { v ->
+                                    actions = actions.toMutableList().also { it[index] = action.copy(emailTo = v) }
+                                },
+                                label = { Text("To (email address)") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            OutlinedTextField(
+                                value = action.emailSubject,
+                                onValueChange = { v ->
+                                    actions = actions.toMutableList().also { it[index] = action.copy(emailSubject = v) }
+                                },
+                                label = { Text("Subject") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            OutlinedTextField(
+                                value = action.emailBody,
+                                onValueChange = { v ->
+                                    actions = actions.toMutableList().also { it[index] = action.copy(emailBody = v) }
+                                },
+                                label = { Text("Message body") },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
                     }
                 }
             }
@@ -344,7 +752,10 @@ fun RuleEditorScreen(
         item {
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 ActionType.entries.forEach { t ->
-                    OutlinedButton(onClick = { actions = actions + RuleAction(type = t) }) {
+                    OutlinedButton(onClick = {
+                        actions = actions + RuleAction(type = t)
+                        if (t == ActionType.SOS_MESSAGE) onRequestSmsPermission()
+                    }) {
                         Text("+ ${t.label}")
                     }
                 }
@@ -374,6 +785,14 @@ fun RuleEditorScreen(
                         }
                         val hour = hourText.toIntOrNull()?.coerceIn(0, 23) ?: 9
                         val minute = minuteText.toIntOrNull()?.coerceIn(0, 59) ?: 0
+                        val lat = latText.toDoubleOrNull() ?: 0.0
+                        val lon = lonText.toDoubleOrNull() ?: 0.0
+                        if (GeofenceValidator.isLocationTrigger(triggerType)) {
+                            if (latText.isBlank() || lonText.isBlank() || !GeofenceValidator.isValidCoordinates(lat, lon)) {
+                                errorMessage = "Enter valid latitude (-90 to 90) and longitude (-180 to 180)."
+                                return@Button
+                            }
+                        }
                         val badUrl = actions.firstOrNull {
                             it.type == ActionType.OPEN_URL &&
                                 !it.url.trim().startsWith("http://", ignoreCase = true) &&
@@ -393,6 +812,16 @@ fun RuleEditorScreen(
                                 minute = minute,
                                 repeatMode = repeatMode,
                                 weekdays = weekdays,
+                                placeName = placeName.trim(),
+                                latitude = lat,
+                                longitude = lon,
+                                radiusMeters = GeofenceValidator.clampRadius(radiusMeters),
+                            ),
+                            condition = RuleCondition(
+                                useTimeWindow = useTimeWindow,
+                                startHour = condStartHour.toIntOrNull()?.coerceIn(0, 23) ?: 22,
+                                endHour = condEndHour.toIntOrNull()?.coerceIn(0, 23) ?: 7,
+                                weekdays = condWeekdays,
                             ),
                             actions = actions,
                             createdAt = initialRule?.createdAt ?: System.currentTimeMillis(),
@@ -485,6 +914,10 @@ data class PermissionStatus(
     val exactAlarmsGranted: Boolean,
     val dndGranted: Boolean,
     val batteryIgnored: Boolean,
+    val fgLocationGranted: Boolean,
+    val bgLocationGranted: Boolean,
+    val smsGranted: Boolean,
+    val writeSettingsGranted: Boolean,
 )
 
 @Composable
@@ -494,6 +927,14 @@ fun SettingsScreen(
     onOpenExactAlarms: () -> Unit,
     onOpenDnd: () -> Unit,
     onOpenBattery: () -> Unit,
+    onRequestLocation: () -> Unit,
+    onRequestBackgroundLocation: () -> Unit,
+    onRequestSms: () -> Unit,
+    onOpenWriteSettings: () -> Unit,
+    onOpenDial112: () -> Unit,
+    onExportBackup: () -> Unit,
+    onImportBackup: () -> Unit,
+    backupMessage: String,
     contentPadding: PaddingValues,
 ) {
     LazyColumn(
@@ -507,7 +948,7 @@ fun SettingsScreen(
             Text("Permissions", style = MaterialTheme.typography.titleMedium)
         }
         item {
-            PermissionRow("Notifications", status.notificationsGranted, "Needed to show notification actions.", onOpenNotifications)
+            PermissionRow("Notifications", status.notificationsGranted, "Needed to show alerts and SOS confirmation.", onOpenNotifications)
         }
         item {
             PermissionRow("Exact alarms", status.exactAlarmsGranted, "Needed so time rules fire on the exact minute.", onOpenExactAlarms)
@@ -516,10 +957,41 @@ fun SettingsScreen(
             PermissionRow("Do Not Disturb access", status.dndGranted, "Needed to turn Do Not Disturb on or off.", onOpenDnd)
         }
         item {
+            PermissionRow("Location (while using)", status.fgLocationGranted, "Step 1: allow precise location while using the app.", onRequestLocation)
+        }
+        item {
+            PermissionRow("Location (all the time)", status.bgLocationGranted, "Step 2: choose Allow all the time so geofences fire when closed.", onRequestBackgroundLocation)
+        }
+        item {
+            PermissionRow("SMS (for SOS)", status.smsGranted, "Only used after you tap Send on an SOS notification.", onRequestSms)
+        }
+        item {
+            PermissionRow("Modify system settings", status.writeSettingsGranted, "Needed only to change screen brightness.", onOpenWriteSettings)
+        }
+        item {
             PermissionRow("Battery optimization", status.batteryIgnored, "Helps rules run on time when the screen is off.", onOpenBattery)
         }
         item {
-            Spacer(Modifier.height(6.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = onExportBackup, modifier = Modifier.weight(1f)) {
+                    Text("Export backup")
+                }
+                OutlinedButton(onClick = onImportBackup, modifier = Modifier.weight(1f)) {
+                    Text("Import backup")
+                }
+            }
+            if (backupMessage.isNotBlank()) {
+                Spacer(Modifier.height(4.dp))
+                Text(backupMessage, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        item {
+            OutlinedButton(onClick = onOpenDial112, modifier = Modifier.fillMaxWidth()) {
+                Text("Emergency dialer (112)")
+            }
+        }
+        item {
+            Spacer(Modifier.height(4.dp))
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("OxygenOS background guide", style = MaterialTheme.typography.titleSmall)
@@ -529,7 +1001,7 @@ fun SettingsScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Text(
-                        "2. Tap Battery optimization above and set Phone Automations to Don't optimize so the phone does not delay your time or charger rules.",
+                        "2. Tap Battery optimization above and set Phone Automations to Don't optimize so the phone does not delay your time, charger, or location rules.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
