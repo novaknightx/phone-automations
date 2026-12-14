@@ -47,3 +47,6 @@ Open `phone-automations` in Android Studio or run from PowerShell:
 ```
 
 Unit tests: **17 tests** across `NextRunCalculatorTest`, `Phase2LogicTest`, `Phase3LogicTest`, `Phase4LogicTest`, `Phase5AuditFixesTest`, `RuleCodecTest`, and `RulesUiControlsTest`.
+
+## Companion Project
+- **[shortcuts-studio](https://github.com/novaknightx/shortcuts-studio)** — Browser-based & Capacitor PWA visual shortcut builder.
